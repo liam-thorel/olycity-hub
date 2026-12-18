@@ -71,6 +71,17 @@
     .file div { flex:1; min-width:0; font-size:13px; }
     .file div span { display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
     .file div small { color:var(--muted); }
+    .link-field { display:flex; gap:8px; }
+    .link-field input { flex:1; min-width:0; height:40px; padding:0 12px; border:1px solid var(--border2); border-radius:8px; background:var(--surf2); color:var(--text); outline:none; }
+    .link-field input:focus { border-color:var(--red); }
+    .link-field button { flex-shrink:0; }
+    .link-thumb { display:grid; place-items:center; width:56px; height:56px; border-radius:6px; background:#000; color:#fff; font-size:20px; object-fit:cover; }
+    .link-times { display:flex; flex-wrap:wrap; gap:6px 10px; margin-top:6px; }
+    .link-times label { display:flex; align-items:center; gap:6px; color:var(--muted); font-size:12px; }
+    .link-times input { width:64px; height:30px; padding:0 6px; border:1px solid var(--border2); border-radius:6px; background:var(--surf); color:var(--text); text-align:center; font-variant-numeric:tabular-nums; }
+    .link-times input:focus { border-color:var(--red); outline:none; }
+    .link-media { position:relative; width:100%; height:100%; display:grid; place-items:center; background:#000 center/cover no-repeat; color:#fff; font-weight:700; }
+    .link-media span { padding:6px 12px; border-radius:999px; background:rgba(0,0,0,.65); font-size:13px; }
     .account { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; }
     .account .hint { flex-basis:100%; }
     .account .hint.err { color:var(--red); }
@@ -219,6 +230,21 @@
             <div><span id="fileName"></span><small id="fileMeta"></small></div>
             <button type="button" class="ghost" id="clearFile">Retirer</button>
           </div>
+          <div class="link-field" id="linkField">
+            <input type="url" id="link" placeholder="…ou un lien : YouTube, clip Twitch, X, Reddit, TikTok…" autocomplete="off" aria-label="Lien vidéo">
+            <button type="button" class="ghost" id="linkAdd">Ajouter</button>
+          </div>
+          <div class="file" id="linkCard">
+            <span id="linkThumb"></span>
+            <div>
+              <span id="linkSite"></span><small id="linkUrl"></small>
+              <div class="link-times">
+                <label>Début <input type="text" id="linkStart" inputmode="decimal" value="0:00" aria-label="Début de l'extrait"></label>
+                <label>Fin <input type="text" id="linkEnd" inputmode="decimal" value="0:15" aria-label="Fin de l'extrait"></label>
+              </div>
+            </div>
+            <button type="button" class="ghost" id="clearLink">Retirer</button>
+          </div>
         </div>
 
         <div class="field">
@@ -305,6 +331,7 @@
     </div>
   </main>
 
+  <script src="./video-links.js"></script>
   <script type="module">
     import { createWebcam, recordClock } from './webcam.mjs';
     // URL du Worker workers/livechat (dépôt OLYVALO), affichée par `wrangler deploy`.
@@ -332,7 +359,7 @@
 
     const $ = id => document.getElementById(id);
     const state = {
-      members: [], receivers: {}, me: null, admin: false, file: null, fileUrl: '', kind: null, natural: null,
+      members: [], receivers: {}, me: null, admin: false, file: null, fileUrl: '', kind: null, natural: null, link: null,
       size: 'moyen', custom: { cx:.5, cy:.45, w:.4, h:.4 }, textPos: 'bas', target: '',
     };
 
@@ -539,6 +566,7 @@
       if (!file) return;
       const kind = kindOf(file);
       if (!kind) { setStatus('Format non pris en charge : PNG, JPEG, WebP, GIF, MP4, WebM ou MOV.', 'err'); return; }
+      if (state.link) clearLink();
       if (state.fileUrl) URL.revokeObjectURL(state.fileUrl);
       state.file = file;
       state.kind = kind;
@@ -553,6 +581,7 @@
         + (file.size > MAX_UPLOAD ? ' · trop lourd (500 Mo max)' : '');
       $('fileCard').classList.add('show');
       $('drop').hidden = true;
+      $('linkField').hidden = true;
       webcam.close();
       $('cam').hidden = true;
       $('camOpen').hidden = true;
@@ -585,8 +614,129 @@
       $('fileCard').classList.remove('show');
       $('drop').hidden = false;
       $('camOpen').hidden = false;
+      $('linkField').hidden = false;
+      forgetPending();
       render();
       resetTrim();
+    }
+
+    // ─── Lien vidéo (YouTube, clip Twitch, X, Reddit…) ───────────────────
+    // Chaque Live lit le lien avec yt-dlp ; seul un passage est joué, du
+    // début à la fin choisis ici. La page s'ouvre aussi avec ?lien=… depuis
+    // la pastille de l'extension, et garde le lien le temps de se connecter.
+    const LINK_CLIP_S = 15;
+    const PENDING_KEY = 'olycity-livechat-pending';
+    const links = window.OlyVideoLinks;
+    const clockS = seconds => {
+      const s = Math.max(0, Math.round(seconds));
+      const h = Math.floor(s / 3600);
+      const m = Math.floor((s % 3600) / 60);
+      const rest = String(s % 60).padStart(2, '0');
+      return h ? `${h}:${String(m).padStart(2, '0')}:${rest}` : `${m}:${rest}`;
+    };
+    const linkSeconds = id => {
+      const ms = links?.parseTimecode($(id).value);
+      return ms === null || ms === undefined ? null : ms / 1000;
+    };
+    const remember = value => { try { sessionStorage.setItem(PENDING_KEY, JSON.stringify(value)); } catch { /* navigation privée */ } };
+    function forgetPending() { try { sessionStorage.removeItem(PENDING_KEY); } catch { /* navigation privée */ } }
+
+    function setLink(raw, { start = null, end = null } = {}) {
+      const link = links?.normalizeVideoLink(raw);
+      if (!link) {
+        setStatus('Lien non pris en charge : YouTube, clips Twitch ou Kick, X, Reddit, TikTok, Instagram, Streamable, Vimeo, Dailymotion, Medal.', 'err');
+        return false;
+      }
+      if (state.file) clearFile();
+      webcam.close();
+      $('cam').hidden = true;
+      const begin = Number.isFinite(start) && start >= 0 ? start : (link.startMs ? link.startMs / 1000 : 0);
+      const finish = Number.isFinite(end) && end > begin ? end : begin + LINK_CLIP_S;
+      Object.assign(state, { link, kind: 'link', natural: { w: 16, h: 9 } });
+      const youtube = links.youtubeId(new URL(link.url));
+      state.link.thumb = youtube ? `https://i.ytimg.com/vi/${youtube}/hqdefault.jpg` : '';
+      $('linkThumb').innerHTML = state.link.thumb ? `<img class="link-thumb" src="${state.link.thumb}" alt="">` : '<span class="link-thumb">▶</span>';
+      $('linkSite').textContent = `Vidéo ${link.site === 'youtube' ? 'YouTube' : link.site}`;
+      $('linkUrl').textContent = link.url;
+      $('linkStart').value = clockS(begin);
+      $('linkEnd').value = clockS(finish);
+      $('linkCard').classList.add('show');
+      $('linkField').hidden = true;
+      $('drop').hidden = true;
+      $('camOpen').hidden = true;
+      $('link').value = '';
+      remember({ lien: link.url, debut: begin, fin: finish });
+      setStatus('');
+      fitCustomToMedia();
+      render();
+      return true;
+    }
+
+    function clearLink() {
+      Object.assign(state, { link: null, kind: null, natural: null });
+      $('linkCard').classList.remove('show');
+      $('linkField').hidden = false;
+      $('drop').hidden = false;
+      $('camOpen').hidden = false;
+      forgetPending();
+      render();
+    }
+
+    /** Extrait choisi pour le lien, ou une erreur lisible. */
+    function linkTrim() {
+      const start = linkSeconds('linkStart');
+      const end = linkSeconds('linkEnd');
+      if (start === null || end === null) return { error: 'Début et fin : par exemple 1:20 et 1:35.' };
+      if (end - start < 1) return { error: 'La fin doit venir au moins une seconde après le début.' };
+      return { trim: { startMs: Math.round(start * 1000), endMs: Math.round(end * 1000) } };
+    }
+
+    // ─── Média transmis par l'extension (image, GIF, vidéo d'un autre site)
+    // L'extension récupère le fichier et le remet à la page : le site ne peut
+    // pas le télécharger lui-même. Le numéro de partage est gardé le temps de
+    // se connecter, puis redemandé au retour de Discord.
+    let shareId = '';
+    const askExtension = () => { if (shareId) window.postMessage({ source: 'olycity-livechat-page', type: 'request', id: shareId }, location.origin); };
+    window.addEventListener('message', event => {
+      if (event.source !== window || event.origin !== location.origin || event.data?.source !== 'olycity-extension') return;
+      const message = event.data;
+      if (message.type === 'ready') { askExtension(); return; }
+      if (message.id !== shareId) return;
+      if (message.type === 'progress') {
+        const size = Number(message.size) || 0;
+        setStatus(size ? `Récupération du média… ${Math.round(Number(message.received) / size * 100)} %` : 'Récupération du média…');
+      } else if (message.type === 'error') {
+        setStatus(String(message.error || 'Média indisponible.'), 'err');
+        shareId = '';
+        forgetPending();
+      } else if (message.type === 'media' && message.file instanceof File) {
+        setStatus('');
+        shareId = '';
+        forgetPending();
+        setFile(message.file);
+      }
+    });
+
+    function restorePending() {
+      const params = new URLSearchParams(location.search);
+      let pending = null;
+      if (params.has('lien') || params.has('partage')) {
+        pending = params.has('lien')
+          ? { lien: params.get('lien'), debut: Number(params.get('debut')), fin: Number(params.get('fin')) }
+          : { partage: params.get('partage') };
+        history.replaceState(null, '', `${location.pathname}${location.hash}`);
+      } else {
+        try { pending = JSON.parse(sessionStorage.getItem(PENDING_KEY) || 'null'); } catch { pending = null; }
+      }
+      if (!pending) return;
+      if (pending.lien) {
+        setLink(pending.lien, { start: Number(pending.debut), end: Number(pending.fin) });
+      } else if (/^[0-9a-f-]{36}$/.test(String(pending.partage || ''))) {
+        shareId = pending.partage;
+        remember({ partage: shareId });
+        setStatus('Récupération du média par l’extension…');
+        askExtension();
+      }
     }
 
     // ─── Découpe d'une vidéo ─────────────────────────────────────────────
@@ -804,8 +954,11 @@
       const boxEl = $('box');
       if (rect) {
         const current = $('media').firstElementChild;
-        if (!current || current.dataset.src !== state.fileUrl) {
-          $('media').innerHTML = state.kind === 'video'
+        const key = state.kind === 'link' ? `link:${state.link.url}` : state.fileUrl;
+        if (!current || current.dataset.src !== key) {
+          $('media').innerHTML = state.kind === 'link'
+            ? `<div class="link-media" data-src="${escapeHtml(key)}"${state.link.thumb ? ` style="background-image:url('${state.link.thumb}')"` : ''}><span>▶ ${escapeHtml(state.link.site === 'youtube' ? 'YouTube' : state.link.site)}</span></div>`
+            : state.kind === 'video'
             ? `<video data-src="${state.fileUrl}" src="${state.fileUrl}" autoplay loop muted playsinline></video>`
             : `<img data-src="${state.fileUrl}" src="${state.fileUrl}" alt="">`;
         }
@@ -857,7 +1010,7 @@
         });
       }
 
-      $('mediaHint').textContent = state.file ? '' : 'facultatif';
+      $('mediaHint').textContent = state.file || state.link ? '' : 'facultatif';
     }
 
     // ─── Placement libre ─────────────────────────────────────────────────
@@ -1050,7 +1203,9 @@
       event.preventDefault();
       const text = $('text').value.trim();
       if (!state.me || !token()) { setStatus('Connecte-toi d\'abord avec Discord.', 'err'); return; }
-      if (!state.file && !text) { setStatus('Ajoute un média, un texte, ou les deux.', 'err'); return; }
+      if (!state.file && !state.link && !text) { setStatus('Ajoute un média, un lien, un texte, ou les deux.', 'err'); return; }
+      const linkClip = state.link ? linkTrim() : null;
+      if (linkClip?.error) { setStatus(linkClip.error, 'err'); return; }
       if (state.file && state.file.size > MAX_UPLOAD) { setStatus('Fichier trop lourd : 500 Mo maximum.', 'err'); return; }
       $('send').disabled = true;
       $('sendLabel').textContent = 'Envoi…';
@@ -1064,6 +1219,7 @@
           textPos: state.textPos,
           mediaKey: state.file ? await uploadFile(state.file) : null,
         };
+        if (state.link) Object.assign(payload, { link: state.link.url, trim: linkClip.trim });
         if (state.size === 'custom') {
           const r = frameRect() || { left: state.custom.cx - state.custom.w / 2, top: state.custom.cy - state.custom.h / 2, ...state.custom };
           payload.box = { cx: r.left + r.w / 2, cy: r.top + r.h / 2, w: r.w, h: r.h };
@@ -1084,6 +1240,7 @@
           : (online.size ? `📺 Envoyé sur ${online.size} écran${online.size > 1 ? 's' : ''}.` : 'Envoyé, mais aucun écran n\'est connecté.'), 'ok');
         $('text').value = '';
         $('count').textContent = '0';
+        if (state.link) clearLink();
         clearFile();
       } catch (error) {
         setStatus(error.message, 'err');
@@ -1119,6 +1276,12 @@
     // ─── Événements ──────────────────────────────────────────────────────
     $('file').addEventListener('change', () => setFile($('file').files[0]));
     $('clearFile').addEventListener('click', clearFile);
+    $('clearLink').addEventListener('click', clearLink);
+    $('linkAdd').addEventListener('click', () => setLink($('link').value));
+    $('link').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); setLink($('link').value); } });
+    ['linkStart', 'linkEnd'].forEach(id => $(id).addEventListener('change', () => {
+      if (state.link) remember({ lien: state.link.url, debut: linkSeconds('linkStart'), fin: linkSeconds('linkEnd') });
+    }));
     $('drop').addEventListener('dragover', e => { e.preventDefault(); $('drop').classList.add('over'); });
     $('drop').addEventListener('dragleave', () => $('drop').classList.remove('over'));
     $('drop').addEventListener('drop', e => { e.preventDefault(); $('drop').classList.remove('over'); setFile(e.dataTransfer.files[0]); });
@@ -1155,6 +1318,7 @@
 
     readOAuthReturn();
     loadAccount();
+    restorePending();
     $('reenable').addEventListener('click', reenable);
     loadMembers().then(loadReceivers);
     setInterval(loadReceivers, 20000);
